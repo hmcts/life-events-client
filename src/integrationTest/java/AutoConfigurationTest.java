@@ -10,7 +10,7 @@ import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.ApplicationContext;
-import org.springframework.web.client.RestTemplate;
+import org.springframework.web.client.RestClient;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -27,6 +27,6 @@ class AutoConfigurationTest {
     void haveApi() {
         assertThat(context.getBeanNamesForType(DeathApiClient.class)).hasSize(1);
         assertThat(context.getBeanNamesForType(DeathService.class)).hasSize(1);
-        assertThat(context.getBeanNamesForType(RestTemplate.class)).hasSize(1);
+        assertThat(context.getBeanNamesForType(RestClient.class)).hasSize(1);
     }
 }
