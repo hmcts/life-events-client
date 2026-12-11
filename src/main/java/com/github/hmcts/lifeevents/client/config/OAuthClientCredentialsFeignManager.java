@@ -12,8 +12,8 @@ import org.springframework.security.oauth2.core.endpoint.OAuth2AccessTokenRespon
 import org.springframework.util.LinkedMultiValueMap;
 import org.springframework.util.MultiValueMap;
 import org.springframework.web.client.HttpClientErrorException;
+import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
-import org.springframework.web.client.RestTemplate;
 
 import java.util.Objects;
 
@@ -22,17 +22,17 @@ public class OAuthClientCredentialsFeignManager {
     private static final Logger logger = LoggerFactory.getLogger(OAuthClientCredentialsFeignManager.class);
 
     private final ClientRegistration clientRegistration;
-    private final RestTemplate restTemplate;
+    private final RestClient restClient;
     private final String username;
     private final String password;
 
 
     public OAuthClientCredentialsFeignManager(ClientRegistration clientRegistration,
-                                              RestTemplate restTemplate,
+                                              RestClient restClient,
                                               String username,
                                               String password) {
         this.clientRegistration = clientRegistration;
-        this.restTemplate = restTemplate;
+        this.restClient = restClient;
         this.username = username;
         this.password = password;
     }
@@ -50,14 +50,13 @@ public class OAuthClientCredentialsFeignManager {
             map.add("password", password);
             logger.info("OAuthClientCredentialsFeignManager getAccessToken with grant_type: {}, client_id: {}",
                     clientRegistration.getAuthorizationGrantType().getValue(), clientRegistration.getClientId());
-            HttpEntity<MultiValueMap<String, String>> request = new HttpEntity<>(map, headers);
 
-            ResponseEntity<OAuth2AccessTokenResponse> response = restTemplate.exchange(
-                    clientRegistration.getProviderDetails().getTokenUri(),
-                    HttpMethod.POST,
-                    request,
-                    OAuth2AccessTokenResponse.class
-            );
+            ResponseEntity<OAuth2AccessTokenResponse> response = restClient.post()
+                    .uri(clientRegistration.getProviderDetails().getTokenUri())
+                    .contentType(MediaType.APPLICATION_FORM_URLENCODED)
+                    .body(map)
+                    .retrieve()
+                    .toEntity(OAuth2AccessTokenResponse.class);
 
             if (!response.getStatusCode().is2xxSuccessful()) {
                 throw new HttpClientErrorException(response.getStatusCode(), "Failed to get LEV token");

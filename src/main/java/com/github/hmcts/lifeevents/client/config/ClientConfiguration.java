@@ -6,12 +6,9 @@ import org.apache.hc.client5.http.config.RequestConfig;
 import org.apache.hc.client5.http.impl.classic.CloseableHttpClient;
 import org.apache.hc.client5.http.impl.classic.HttpClients;
 import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManager;
-import org.apache.hc.client5.http.socket.ConnectionSocketFactory;
-import org.apache.hc.client5.http.socket.PlainConnectionSocketFactory;
+import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManagerBuilder;
+import org.apache.hc.client5.http.ssl.ClientTlsStrategyBuilder;
 import org.apache.hc.client5.http.ssl.NoopHostnameVerifier;
-import org.apache.hc.client5.http.ssl.SSLConnectionSocketFactory;
-import org.apache.hc.core5.http.config.Registry;
-import org.apache.hc.core5.http.config.RegistryBuilder;
 import org.bouncycastle.jce.provider.BouncyCastleProvider;
 import org.bouncycastle.openssl.PEMKeyPair;
 import org.bouncycastle.openssl.PEMParser;
@@ -24,8 +21,8 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
-import org.springframework.boot.restclient.RestTemplateBuilder;
 import org.springframework.context.annotation.Bean;
+import org.springframework.http.HttpStatusCode;
 import org.springframework.http.client.ClientHttpRequestFactory;
 import org.springframework.http.client.HttpComponentsClientHttpRequestFactory;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
@@ -34,7 +31,7 @@ import org.springframework.security.oauth2.client.http.OAuth2ErrorResponseErrorH
 import org.springframework.security.oauth2.client.registration.ClientRegistration;
 import org.springframework.security.oauth2.client.registration.ClientRegistrationRepository;
 import org.springframework.security.oauth2.core.http.converter.OAuth2AccessTokenResponseHttpMessageConverter;
-import org.springframework.web.client.RestTemplate;
+import org.springframework.web.client.RestClient;
 
 import javax.net.ssl.KeyManager;
 import javax.net.ssl.KeyManagerFactory;
@@ -56,7 +53,6 @@ import java.security.UnrecoverableKeyException;
 import java.security.cert.CertificateException;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
-import java.util.Arrays;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
@@ -79,15 +75,21 @@ public class ClientConfiguration {
     }
 
     @Bean
-    public RestTemplate restTemplate(
-            RestTemplateBuilder restTemplateBuilder,
-            @Qualifier("client-http-request-factory") Supplier<ClientHttpRequestFactory> clientHttpRequestFactory) {
-        return restTemplateBuilder
-                .requestFactory(clientHttpRequestFactory)
-                .messageConverters(Arrays.asList(
-                        new FormHttpMessageConverter(),
-                        new OAuth2AccessTokenResponseHttpMessageConverter()))
-                .errorHandler(new OAuth2ErrorResponseErrorHandler())
+    public RestClient restClient(
+            RestClient.Builder builder,
+            @Qualifier("client-http-request-factory")
+            Supplier<ClientHttpRequestFactory> clientHttpRequestFactory) {
+        OAuth2ErrorResponseErrorHandler errorHandler =
+                new OAuth2ErrorResponseErrorHandler();
+        return builder
+                .requestFactory(clientHttpRequestFactory.get())
+                .configureMessageConverters(converters -> converters
+                        .disableDefaults()
+                        .addCustomConverter(new FormHttpMessageConverter())
+                        .addCustomConverter(new OAuth2AccessTokenResponseHttpMessageConverter()))
+                .defaultStatusHandler(HttpStatusCode::isError,
+                        (request, response) -> errorHandler.handleError(
+                                request.getURI(), request.getMethod(), response))
                 .build();
     }
 
@@ -105,17 +107,15 @@ public class ClientConfiguration {
             return () -> {
                 try {
                     SSLContext sslContext = getSSLContext(publicCertificate, privateKey);
-                    final SSLConnectionSocketFactory sslConnectionSocketFactory =
-                            new SSLConnectionSocketFactory(sslContext, NoopHostnameVerifier.INSTANCE);
-                    final Registry<ConnectionSocketFactory> socketFactoryRegistry =
-                            RegistryBuilder.<ConnectionSocketFactory>create()
-                            .register("http", PlainConnectionSocketFactory.getSocketFactory())
-                            .register("https", sslConnectionSocketFactory)
-                            .build();
                     final PoolingHttpClientConnectionManager cm =
-                            new PoolingHttpClientConnectionManager(socketFactoryRegistry);
-                    cm.setMaxTotal(maxTotalHttpClient);
-                    cm.setDefaultMaxPerRoute(maxClientPerRoute);
+                            PoolingHttpClientConnectionManagerBuilder.create()
+                                    .setTlsSocketStrategy(ClientTlsStrategyBuilder.create()
+                                            .setSslContext(sslContext)
+                                            .setHostnameVerifier(NoopHostnameVerifier.INSTANCE)
+                                            .buildClassic())
+                                    .setMaxConnTotal(maxTotalHttpClient)
+                                    .setMaxConnPerRoute(maxClientPerRoute)
+                                    .build();
                     final CloseableHttpClient httpClient = HttpClients.custom()
                             .setConnectionManager(cm)
                             .setDefaultRequestConfig(getRequestConfig())
@@ -125,7 +125,6 @@ public class ClientConfiguration {
                          | KeyManagementException | UnrecoverableKeyException e) {
                     logger.error("Failed to set up HTTP client with SSL context: {}", e.getMessage(), e);
                     throw new IllegalStateException("Failed to create HTTP client: " + e.getMessage(), e);
-
                 }
             };
         }
@@ -134,12 +133,18 @@ public class ClientConfiguration {
     @Bean("client-http-request-factory")
     @ConditionalOnMissingBean(name = "client-http-request-factory")
     public Supplier<ClientHttpRequestFactory> plainClientHttpRequestFactory() {
-        return SimpleClientHttpRequestFactory::new;
+        return () -> {
+            SimpleClientHttpRequestFactory factory =
+                    new SimpleClientHttpRequestFactory();
+            factory.setConnectTimeout(10000);
+            factory.setReadTimeout(10000);
+            return factory;
+        };
     }
 
     @Bean
-    @ConditionalOnBean(value = RestTemplate.class)
-    public RequestInterceptor requestInterceptor(RestTemplate restTemplate,
+    @ConditionalOnBean(value = RestClient.class)
+    public RequestInterceptor requestInterceptor(RestClient restClient,
                                                  @Value("${lev.bearertoken.username}") String username,
                                                  @Value("${lev.bearertoken.password}") String password
     ) {
@@ -147,7 +152,7 @@ public class ClientConfiguration {
         ClientRegistration clientRegistration = clientRegistrationRepository.findByRegistrationId("homeoffice");
         return requestTemplate -> {
             OAuthClientCredentialsFeignManager clientCredentialsFeignManager =
-                    new OAuthClientCredentialsFeignManager(clientRegistration, restTemplate, username, password);
+                    new OAuthClientCredentialsFeignManager(clientRegistration, restClient, username, password);
             requestTemplate.header("Authorization", "Bearer " + clientCredentialsFeignManager.getAccessToken());
         };
     }
