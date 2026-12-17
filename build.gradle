@@ -188,7 +188,7 @@ dependencies {
     implementation group: 'jakarta.validation', name: 'jakarta.validation-api', version: '3.1.1'
 
     implementation group: 'io.github.openfeign', name: 'feign-jackson', version: '13.19'
-    implementation group: 'com.fasterxml.jackson.datatype', name: 'jackson-datatype-jsr310', version: '2.23.0'
+    implementation group: 'com.fasterxml.jackson.datatype', name: 'jackson-datatype-jsr310', version: '2.23.1'
     implementation group: 'org.openapitools', name: 'jackson-databind-nullable', version: '0.2.13'
     implementation group: 'org.hibernate.validator', name: 'hibernate-validator', version: '9.2.0.Final'
     implementation group: 'org.apache.httpcomponents.client5', name: 'httpclient5', version: '5.6.6'
