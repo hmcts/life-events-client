@@ -1,17 +1,14 @@
 package com.github.hmcts.lifeevents.client.config;
 
-import feign.Client;
+import feign.DefaultClient;
 import feign.RequestInterceptor;
 import org.apache.hc.client5.http.config.RequestConfig;
 import org.apache.hc.client5.http.impl.classic.CloseableHttpClient;
 import org.apache.hc.client5.http.impl.classic.HttpClients;
 import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManager;
-import org.apache.hc.client5.http.socket.ConnectionSocketFactory;
-import org.apache.hc.client5.http.socket.PlainConnectionSocketFactory;
+import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManagerBuilder;
+import org.apache.hc.client5.http.ssl.ClientTlsStrategyBuilder;
 import org.apache.hc.client5.http.ssl.NoopHostnameVerifier;
-import org.apache.hc.client5.http.ssl.SSLConnectionSocketFactory;
-import org.apache.hc.core5.http.config.Registry;
-import org.apache.hc.core5.http.config.RegistryBuilder;
 import org.bouncycastle.jce.provider.BouncyCastleProvider;
 import org.bouncycastle.openssl.PEMKeyPair;
 import org.bouncycastle.openssl.PEMParser;
@@ -24,8 +21,8 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
-import org.springframework.boot.restclient.RestTemplateBuilder;
 import org.springframework.context.annotation.Bean;
+import org.springframework.http.HttpStatusCode;
 import org.springframework.http.client.ClientHttpRequestFactory;
 import org.springframework.http.client.HttpComponentsClientHttpRequestFactory;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
@@ -34,7 +31,7 @@ import org.springframework.security.oauth2.client.http.OAuth2ErrorResponseErrorH
 import org.springframework.security.oauth2.client.registration.ClientRegistration;
 import org.springframework.security.oauth2.client.registration.ClientRegistrationRepository;
 import org.springframework.security.oauth2.core.http.converter.OAuth2AccessTokenResponseHttpMessageConverter;
-import org.springframework.web.client.RestTemplate;
+import org.springframework.web.client.RestClient;
 
 import javax.net.ssl.KeyManager;
 import javax.net.ssl.KeyManagerFactory;
@@ -56,7 +53,6 @@ import java.security.UnrecoverableKeyException;
 import java.security.cert.CertificateException;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
-import java.util.Arrays;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
@@ -79,23 +75,28 @@ public class ClientConfiguration {
     }
 
     @Bean
-    public RestTemplate restTemplate(
-            RestTemplateBuilder restTemplateBuilder,
+    public RestClient restClient(
+            RestClient.Builder builder,
             @Qualifier("client-http-request-factory") Supplier<ClientHttpRequestFactory> clientHttpRequestFactory) {
-        return restTemplateBuilder
-                .requestFactory(clientHttpRequestFactory)
-                .messageConverters(Arrays.asList(
-                        new FormHttpMessageConverter(),
-                        new OAuth2AccessTokenResponseHttpMessageConverter()))
-                .errorHandler(new OAuth2ErrorResponseErrorHandler())
-                .build();
+        OAuth2ErrorResponseErrorHandler errorHandler =
+            new OAuth2ErrorResponseErrorHandler();
+        return builder
+            .requestFactory(clientHttpRequestFactory.get())
+            .configureMessageConverters(converters -> converters
+                .disableDefaults()
+                .addCustomConverter(new FormHttpMessageConverter())
+                .addCustomConverter(new OAuth2AccessTokenResponseHttpMessageConverter()))
+            .defaultStatusHandler(HttpStatusCode::isError,
+                (request, response) -> errorHandler.handleError(
+                    request.getURI(), request.getMethod(), response))
+            .build();
     }
 
     @Bean("client-http-request-factory")
     @ConditionalOnProperty(name = "lev.ssl.publicCertificate")
     Supplier<ClientHttpRequestFactory> sslClientHttpRequestFactory(
-            @Value("${lev.ssl.publicCertificate}") String publicCertificate,
-            @Value("${lev.ssl.privateKey}") String privateKey
+        @Value("${lev.ssl.publicCertificate}") String publicCertificate,
+        @Value("${lev.ssl.privateKey}") String privateKey
     ) {
         if (privateKey == null) {
             logger.info("LEV private key not set");
@@ -105,27 +106,24 @@ public class ClientConfiguration {
             return () -> {
                 try {
                     SSLContext sslContext = getSSLContext(publicCertificate, privateKey);
-                    final SSLConnectionSocketFactory sslConnectionSocketFactory =
-                            new SSLConnectionSocketFactory(sslContext, NoopHostnameVerifier.INSTANCE);
-                    final Registry<ConnectionSocketFactory> socketFactoryRegistry =
-                            RegistryBuilder.<ConnectionSocketFactory>create()
-                            .register("http", PlainConnectionSocketFactory.getSocketFactory())
-                            .register("https", sslConnectionSocketFactory)
-                            .build();
                     final PoolingHttpClientConnectionManager cm =
-                            new PoolingHttpClientConnectionManager(socketFactoryRegistry);
-                    cm.setMaxTotal(maxTotalHttpClient);
-                    cm.setDefaultMaxPerRoute(maxClientPerRoute);
-                    final CloseableHttpClient httpClient = HttpClients.custom()
-                            .setConnectionManager(cm)
-                            .setDefaultRequestConfig(getRequestConfig())
+                        PoolingHttpClientConnectionManagerBuilder.create()
+                            .setTlsSocketStrategy(ClientTlsStrategyBuilder.create()
+                                .setSslContext(sslContext)
+                                .setHostnameVerifier(NoopHostnameVerifier.INSTANCE)
+                                .buildClassic())
+                            .setMaxConnTotal(maxTotalHttpClient)
+                            .setMaxConnPerRoute(maxClientPerRoute)
                             .build();
+                    final CloseableHttpClient httpClient = HttpClients.custom()
+                        .setConnectionManager(cm)
+                        .setDefaultRequestConfig(getRequestConfig())
+                        .build();
                     return new HttpComponentsClientHttpRequestFactory(httpClient);
                 } catch (IOException | NoSuchAlgorithmException | KeyStoreException | CertificateException
                          | KeyManagementException | UnrecoverableKeyException e) {
                     logger.error("Failed to set up HTTP client with SSL context: {}", e.getMessage(), e);
                     throw new IllegalStateException("Failed to create HTTP client: " + e.getMessage(), e);
-
                 }
             };
         }
@@ -134,41 +132,46 @@ public class ClientConfiguration {
     @Bean("client-http-request-factory")
     @ConditionalOnMissingBean(name = "client-http-request-factory")
     public Supplier<ClientHttpRequestFactory> plainClientHttpRequestFactory() {
-        return SimpleClientHttpRequestFactory::new;
+        return () -> {
+            SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
+            factory.setConnectTimeout(10000);
+            factory.setReadTimeout(10000);
+            return factory;
+        };
     }
 
     @Bean
-    @ConditionalOnBean(value = RestTemplate.class)
-    public RequestInterceptor requestInterceptor(RestTemplate restTemplate,
-                                                 @Value("${lev.bearertoken.username}") String username,
-                                                 @Value("${lev.bearertoken.password}") String password
+    @ConditionalOnBean(value = RestClient.class)
+    public RequestInterceptor requestInterceptor(
+        RestClient restClient,
+        @Value("${lev.bearertoken.username}") String username,
+        @Value("${lev.bearertoken.password}") String password
     ) {
         logger.info("requestInterceptor username: {}", username);
         ClientRegistration clientRegistration = clientRegistrationRepository.findByRegistrationId("homeoffice");
         return requestTemplate -> {
             OAuthClientCredentialsFeignManager clientCredentialsFeignManager =
-                    new OAuthClientCredentialsFeignManager(clientRegistration, restTemplate, username, password);
+                new OAuthClientCredentialsFeignManager(clientRegistration, restClient, username, password);
             requestTemplate.header("Authorization", "Bearer " + clientCredentialsFeignManager.getAccessToken());
         };
     }
 
     @Bean
     @ConditionalOnProperty(name = "lev.ssl.publicCertificate")
-    public Client levClient(
-            @Value("${lev.ssl.publicCertificate}") String publicCertificate,
-            @Value("${lev.ssl.privateKey}") String privateKey
-    )
-            throws NoSuchAlgorithmException, KeyStoreException,
-            CertificateException, IOException, KeyManagementException, UnrecoverableKeyException {
+    public DefaultClient levClient(
+        @Value("${lev.ssl.publicCertificate}") String publicCertificate,
+        @Value("${lev.ssl.privateKey}") String privateKey
+    ) throws NoSuchAlgorithmException, KeyStoreException, CertificateException,
+            IOException, KeyManagementException, UnrecoverableKeyException {
         logger.info("levClient()");
-        return new Client.Default(getClientSSLSocketFactory(publicCertificate, privateKey), null);
+        return new DefaultClient(getClientSSLSocketFactory(publicCertificate, privateKey), null);
     }
 
     @Bean
-    @ConditionalOnMissingBean(Client.class)
-    public Client levClientNoOp() {
+    @ConditionalOnMissingBean(DefaultClient.class)
+    public DefaultClient levClientNoOp() {
         logger.info("Creating no-op LEV client");
-        return new Client.Default(null, null);
+        return new DefaultClient(null, null);
     }
 
     private SSLSocketFactory getClientSSLSocketFactory(String publicCertificate, String privateKey)
@@ -214,7 +217,7 @@ public class ClientConfiguration {
         keyStore.setKeyEntry("alias", key, null, new java.security.cert.Certificate[]{certificate});
 
         KeyManagerFactory kmf = KeyManagerFactory
-                .getInstance(KeyManagerFactory.getDefaultAlgorithm());
+            .getInstance(KeyManagerFactory.getDefaultAlgorithm());
         kmf.init(keyStore, null);
         KeyManager[] keyManagers = kmf.getKeyManagers();
 
@@ -230,8 +233,8 @@ public class ClientConfiguration {
     private RequestConfig getRequestConfig() {
         int timeout = 10000;
         return RequestConfig.custom()
-                .setResponseTimeout(timeout, TimeUnit.MILLISECONDS)
-                .setConnectionRequestTimeout(timeout, TimeUnit.MILLISECONDS)
-                .build();
+            .setResponseTimeout(timeout, TimeUnit.MILLISECONDS)
+            .setConnectionRequestTimeout(timeout, TimeUnit.MILLISECONDS)
+            .build();
     }
 }
